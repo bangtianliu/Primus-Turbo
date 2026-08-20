@@ -6,7 +6,7 @@
 # Vendored from https://github.com/AMD-Triton/gluon-kernels
 # Source path: kernels/cdna4/fa/f16_fa_gfx950_common.py
 # Source branch: bangtian/fa-fwd-gfx950-gluon-optimized
-# Source commit: 06f7b743ca68270849e46b31f306f30f3dc7b77d
+# Source commit: 05b349b545ef713cd0ba41a3d89ddf3e3eb6b2c3
 #
 # Port delta: retained production JIT, metadata, shape, and stride helpers;
 # removed standalone input, reference, benchmark, display, and serialization code.
@@ -92,6 +92,7 @@ def attn_fwd_inner(
     kt_blocked_layout: gl.constexpr, blocked_layout: gl.constexpr,
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr, v_dot_layout: gl.constexpr,
     mma_layout: gl.constexpr, mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr = False,
 ):
     """Inner attention loop over K/V blocks with shared memory staging."""
     SEQK = seqlen_k if VARLEN else MAX_SEQLENS_K
@@ -126,7 +127,12 @@ def attn_fwd_inner(
 
         if MASK_STEPS and IS_CAUSAL:
             causal_offs_n = start_n + gl.arange(0, BLOCK_N, layout=mma_offs_n_col)
-            causal_offs_m = start_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=mma_offs_m_row)
+            local_m = gl.arange(0, BLOCK_M, layout=mma_offs_m_row)
+            if BALANCE_CAUSAL_WAVES:
+                wave_m = local_m // 32
+                wave_m = wave_m ^ ((wave_m // 4) * 3)
+                local_m = wave_m * 32 + local_m % 32
+            causal_offs_m = start_m * BLOCK_M + local_m
             causal_boundary = causal_offs_m[:, None] + (SEQK - SEQQ)
             causal_mask = causal_offs_n[None, :] <= causal_boundary
             qk = gl.where(causal_mask, qk, gl.full([BLOCK_M, BLOCK_N], float("-inf"),

@@ -6,7 +6,7 @@
 # Vendored from https://github.com/AMD-Triton/gluon-kernels
 # Source path: kernels/cdna4/fa/f16_fa_gfx950_rotated_4cluster.py
 # Source branch: bangtian/fa-fwd-gfx950-gluon-optimized
-# Source commit: 06f7b743ca68270849e46b31f306f30f3dc7b77d
+# Source commit: 05b349b545ef713cd0ba41a3d89ddf3e3eb6b2c3
 #
 # Port delta: retained the measured non-persistent/short-causal schedules and
 # ordinary AMDGPU function-attribute autotune candidates; removed the standalone
@@ -78,6 +78,7 @@ def sc_vec1(qk, m_run, start_n, start_m,
             MASK_STEPS: gl.constexpr, IS_CAUSAL: gl.constexpr,
             MAX_SEQLENS_Q: gl.constexpr, MAX_SEQLENS_K: gl.constexpr,
             BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
+            BALANCE_CAUSAL_WAVES: gl.constexpr,
             mma_layout: gl.constexpr,
             mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr):
     """VEC1: softmax numerator -- (mask +) new row-max + exp2 burst (DOT2 cluster).
@@ -99,7 +100,12 @@ def sc_vec1(qk, m_run, start_n, start_m,
         qk_sm = qk if POSITIVE_SCALE else qk * qk_scale
         if IS_CAUSAL:
             causal_offs_n = start_n + gl.arange(0, BLOCK_N, layout=mma_offs_n_col)
-            causal_offs_m = start_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=mma_offs_m_row)
+            local_m = gl.arange(0, BLOCK_M, layout=mma_offs_m_row)
+            if BALANCE_CAUSAL_WAVES:
+                wave_m = local_m // 32
+                wave_m = wave_m ^ ((wave_m // 4) * 3)
+                local_m = wave_m * 32 + local_m % 32
+            causal_offs_m = start_m * BLOCK_M + local_m
             causal_boundary = causal_offs_n[None, :] + MAX_SEQLENS_Q - MAX_SEQLENS_K
             causal_mask = causal_offs_m[:, None] >= causal_boundary
             qk_sm = gl.where(causal_mask, qk_sm, gl.full([BLOCK_M, BLOCK_N], float("-inf"),
@@ -831,14 +837,10 @@ def sc_predicated_causal_tile(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr,
     v_dot_layout: gl.constexpr, mma_layout: gl.constexpr,
     mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
 ):
     """Compute one causal tile inside a wave-uniform predicated region."""
-    BALANCE_CAUSAL_WAVES: gl.constexpr = (
-        MAX_SEQLENS_Q == MAX_SEQLENS_K
-        and q_dot.shape[1] == 128
-        and BLOCK_M == 256 and gl.num_warps() == 8
-    )
     kt_dot = sc_lr(kt_slot, kt_dot_layout)
     qk = compute_dot1_qk(q_dot, kt_dot, BLOCK_M, BLOCK_N, mma_layout)
     USE_CLASS_DIAGONAL_LAZY: gl.constexpr = (
@@ -911,6 +913,7 @@ def sc_predicated_causal_tile_final(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr,
     v_dot_layout: gl.constexpr, mma_layout: gl.constexpr,
     mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
 ):
     """Compute a wave's final tile and expose reciprocal work beside P*V."""
@@ -929,7 +932,8 @@ def sc_predicated_causal_tile_final(
         if MAX_SEQLENS_Q <= 512:
             acc, l_i, m_i, p = sc_softmax_causal_lazy_pack64(
                 acc, l_i, m_i, qk, start_n, start_m, qk_scale,
-                MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N, False,
+                MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N,
+                BALANCE_CAUSAL_WAVES,
                 (DIAGONAL_LAZY_RESCALE_THRESHOLD_FP16
                  if q_dot.dtype == gl.float16
                  else DIAGONAL_LAZY_RESCALE_THRESHOLD),
@@ -939,7 +943,8 @@ def sc_predicated_causal_tile_final(
         else:
             acc, l_i, m_i, p = sc_softmax_causal_lazy_pack64(
                 acc, l_i, m_i, qk, start_n, start_m, qk_scale,
-                MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N, False,
+                MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N,
+                BALANCE_CAUSAL_WAVES,
                 DIAGONAL_LAZY_RESCALE_THRESHOLD_FP16,
                 False, True,
                 mma_layout, mma_offs_n_col, mma_offs_m_row,
@@ -950,7 +955,8 @@ def sc_predicated_causal_tile_final(
             MAX_SEQLENS_Q, MAX_SEQLENS_K, qk_scale,
             MAX_SEQLENS_Q, MAX_SEQLENS_K,
             BLOCK_M, BLOCK_N, True, True, False,
-            mma_layout, mma_offs_n_col, mma_offs_m_row, False,
+            mma_layout, mma_offs_n_col, mma_offs_m_row,
+            BALANCE_CAUSAL_WAVES,
         )
     p_dot = gl.convert_layout(p.to(q_dot.dtype), p_dot_layout)
     l_recip = gl.extra.libdevice.fast_dividef(1.0, l_i)
@@ -969,6 +975,7 @@ def sc_predicated_causal_tile_from_state(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr,
     v_dot_layout: gl.constexpr, mma_layout: gl.constexpr,
     mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
 ):
     """Predicated tile whose carried merge state is supplied read-only."""
@@ -979,6 +986,7 @@ def sc_predicated_causal_tile_from_state(
         BLOCK_M, BLOCK_N,
         kt_dot_layout, p_dot_layout, v_dot_layout,
         mma_layout, mma_offs_n_col, mma_offs_m_row,
+        BALANCE_CAUSAL_WAVES,
         ENABLE_CLASS_DIAGONAL_LAZY,
     )
 
@@ -994,6 +1002,7 @@ def sc_predicated_causal_tile_final_from_state(
     kt_dot_layout: gl.constexpr, p_dot_layout: gl.constexpr,
     v_dot_layout: gl.constexpr, mma_layout: gl.constexpr,
     mma_offs_n_col: gl.constexpr, mma_offs_m_row: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     ENABLE_CLASS_DIAGONAL_LAZY: gl.constexpr,
 ):
     """Final-tile variant whose carried merge state is supplied read-only."""
@@ -1004,6 +1013,7 @@ def sc_predicated_causal_tile_final_from_state(
         BLOCK_M, BLOCK_N,
         kt_dot_layout, p_dot_layout, v_dot_layout,
         mma_layout, mma_offs_n_col, mma_offs_m_row,
+        BALANCE_CAUSAL_WAVES,
         ENABLE_CLASS_DIAGONAL_LAZY,
     )
 
@@ -1065,6 +1075,7 @@ def attn_fwd_inner_short(
     BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
     BLOCK_DMODEL: gl.constexpr, ACTUAL_BLOCK_DMODEL: gl.constexpr,
     IS_CAUSAL: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     DIAGONAL_PREFETCHED: gl.constexpr,
     SKIP_ENTRY_WAIT: gl.constexpr,
     kt_async_layout: gl.constexpr, v_async_layout: gl.constexpr,
@@ -1094,13 +1105,6 @@ def attn_fwd_inner_short(
     WAVE_SKIP_CAUSAL: gl.constexpr = (
         HAS_WARP_PREDICATE and IS_CAUSAL
         and BLOCK_M == 32 * gl.num_warps()
-    )
-    BALANCE_CAUSAL_WAVES: gl.constexpr = (
-        WAVE_SKIP_CAUSAL
-        and MAX_SEQLENS_Q == MAX_SEQLENS_K
-        and MAX_SEQLENS_Q % BLOCK_M == 0
-        and BLOCK_DMODEL == 128
-        and BLOCK_M == 256 and BLOCK_N <= 64 and gl.num_warps() == 8
     )
     MASK_LOADS: gl.constexpr = (
         MAX_SEQLENS_K % BLOCK_N != 0
@@ -1185,6 +1189,7 @@ def attn_fwd_inner_short(
                         BLOCK_M, BLOCK_N,
                         kt_dot_layout, p_dot_layout, v_dot_layout,
                         mma_layout, mma_offs_n_col, mma_offs_m_row,
+                        BALANCE_CAUSAL_WAVES,
                         ENABLE_CLASS_DIAGONAL_LAZY,
                     ),
                 )
@@ -1201,6 +1206,7 @@ def attn_fwd_inner_short(
                         BLOCK_M, BLOCK_N,
                         kt_dot_layout, p_dot_layout, v_dot_layout,
                         mma_layout, mma_offs_n_col, mma_offs_m_row,
+                        BALANCE_CAUSAL_WAVES,
                         ENABLE_CLASS_DIAGONAL_LAZY,
                     ),
                 )
@@ -1226,6 +1232,7 @@ def attn_fwd_inner_short(
                     BLOCK_M, half_n,
                     kt_dot_layout, p_dot_layout, v_dot_layout,
                     mma_layout, mma_offs_n_col, mma_offs_m_row,
+                    BALANCE_CAUSAL_WAVES,
                     ENABLE_CLASS_DIAGONAL_LAZY,
                 ),
             )
@@ -1296,6 +1303,7 @@ def attn_fwd_inner_short(
                 MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N,
                 kt_dot_layout, p_dot_layout, v_dot_layout,
                 mma_layout, mma_offs_n_col, mma_offs_m_row,
+                BALANCE_CAUSAL_WAVES,
                 ENABLE_CLASS_DIAGONAL_LAZY,
             ),
         )
@@ -1310,6 +1318,7 @@ def attn_fwd_inner_short(
                 MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, half_n,
                 kt_dot_layout, p_dot_layout, v_dot_layout, mma_layout,
                 mma_offs_n_col, mma_offs_m_row,
+                BALANCE_CAUSAL_WAVES,
                 ENABLE_CLASS_DIAGONAL_LAZY,
             ),
         )
@@ -1353,6 +1362,7 @@ def attn_fwd_inner_short(
                     MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N,
                     kt_dot_layout, p_dot_layout, v_dot_layout,
                     mma_layout, mma_offs_n_col, mma_offs_m_row,
+                    BALANCE_CAUSAL_WAVES,
                     ENABLE_CLASS_DIAGONAL_LAZY,
                 ),
             )
@@ -1370,6 +1380,7 @@ def attn_fwd_inner_short(
                     MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, half_n,
                     kt_dot_layout, p_dot_layout, v_dot_layout, mma_layout,
                     mma_offs_n_col, mma_offs_m_row,
+                    BALANCE_CAUSAL_WAVES,
                     ENABLE_CLASS_DIAGONAL_LAZY,
                 ),
             )
@@ -1389,6 +1400,7 @@ def attn_fwd_inner_short(
                     MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, BLOCK_N,
                     kt_dot_layout, p_dot_layout, v_dot_layout,
                     mma_layout, mma_offs_n_col, mma_offs_m_row,
+                    BALANCE_CAUSAL_WAVES,
                     ENABLE_CLASS_DIAGONAL_LAZY,
                 ),
             )
@@ -1403,6 +1415,7 @@ def attn_fwd_inner_short(
                     MAX_SEQLENS_Q, MAX_SEQLENS_K, BLOCK_M, half_n,
                     kt_dot_layout, p_dot_layout, v_dot_layout, mma_layout,
                     mma_offs_n_col, mma_offs_m_row,
+                    BALANCE_CAUSAL_WAVES,
                     ENABLE_CLASS_DIAGONAL_LAZY,
                 ),
             )
@@ -1462,6 +1475,7 @@ def attn_fwd_inner_short(
                             BLOCK_M, BLOCK_N,
                             kt_dot_layout, p_dot_layout, v_dot_layout,
                             mma_layout, mma_offs_n_col, mma_offs_m_row,
+                            BALANCE_CAUSAL_WAVES,
                             ENABLE_CLASS_DIAGONAL_LAZY,
                         ),
                     )
@@ -1584,6 +1598,7 @@ def attn_fwd_inner_pipelined(
     BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, BLOCK_DMODEL: gl.constexpr,
     ACTUAL_BLOCK_DMODEL: gl.constexpr,
     MASK_STEPS: gl.constexpr, IS_CAUSAL: gl.constexpr,
+    BALANCE_CAUSAL_WAVES: gl.constexpr,
     SKIP_ENTRY_WAIT: gl.constexpr,
     SEPARATE_K_SLOTS: gl.constexpr,
     CHAIN_BF16_ROWSUM: gl.constexpr,
@@ -1809,7 +1824,8 @@ def attn_fwd_inner_pipelined(
         m_run, p_c, alpha_c = sc_vec1(
             qk, m_i, n0, start_m, qk_scale,
             MASK_STEPS, IS_CAUSAL, MAX_SEQLENS_Q, MAX_SEQLENS_K,
-            BLOCK_M, BLOCK_N, mma_layout, mma_offs_n_col, mma_offs_m_row)
+            BLOCK_M, BLOCK_N, BALANCE_CAUSAL_WAVES,
+            mma_layout, mma_offs_n_col, mma_offs_m_row)
 
     # Keep the K-slot WAR handoff after every QK fragment has consumed LRK[0].
     # A plain source barrier has no SSA edge to qk, so the backend can otherwise
@@ -2043,14 +2059,15 @@ def attn_fwd_inner_pipelined(
                     m_run, p_c, alpha_c = sc_vec1(
                         qk, m_run, ahead_n, start_m, qk_scale,
                         MASK_STEPS, IS_CAUSAL, MAX_SEQLENS_Q, MAX_SEQLENS_K,
-                        BLOCK_M, BLOCK_N, mma_layout, mma_offs_n_col, mma_offs_m_row)
+                        BLOCK_M, BLOCK_N, BALANCE_CAUSAL_WAVES,
+                        mma_layout, mma_offs_n_col, mma_offs_m_row)
                     acc_sub1 = do_mma("mfma_cdna4", p_dot, v_sub1, acc_sub1)
                 else:
                     acc = sc_dot_pv(acc, p_dot, v_dot)
                     m_run, p_c, alpha_c = sc_vec1(
                         qk, m_run, ahead_n, start_m, qk_scale,
                         MASK_STEPS, IS_CAUSAL, MAX_SEQLENS_Q, MAX_SEQLENS_K,
-                        BLOCK_M, BLOCK_N, mma_layout,
+                        BLOCK_M, BLOCK_N, BALANCE_CAUSAL_WAVES, mma_layout,
                         mma_offs_n_col, mma_offs_m_row)
 
             cdna4_async.wait_group(WAIT_LOOP - 1)
@@ -2228,7 +2245,8 @@ def attn_fwd_inner_pipelined(
         m_run, p_c, alpha_c = sc_vec1(
             qk, m_run, nm2_n, start_m, qk_scale,
             MASK_STEPS, IS_CAUSAL, MAX_SEQLENS_Q, MAX_SEQLENS_K,
-            BLOCK_M, BLOCK_N, mma_layout, mma_offs_n_col, mma_offs_m_row)
+            BLOCK_M, BLOCK_N, BALANCE_CAUSAL_WAVES,
+            mma_layout, mma_offs_n_col, mma_offs_m_row)
     if USE_LAZY_RESCALE:
         acc, l_i = sc_rescale_lazy(
             acc, l_i, delta_c, advance_c)
@@ -2297,7 +2315,8 @@ def attn_fwd_inner_pipelined(
         m_run, p_c, alpha_c = sc_vec1(
             qk, m_run, nm1_n, start_m, qk_scale,
             MASK_STEPS, IS_CAUSAL, MAX_SEQLENS_Q, MAX_SEQLENS_K,
-            BLOCK_M, BLOCK_N, mma_layout, mma_offs_n_col, mma_offs_m_row)
+            BLOCK_M, BLOCK_N, BALANCE_CAUSAL_WAVES,
+            mma_layout, mma_offs_n_col, mma_offs_m_row)
     if USE_LAZY_RESCALE:
         acc, l_i = sc_rescale_lazy(
             acc, l_i, delta_c, advance_c)
@@ -2371,6 +2390,7 @@ class AttentionInnerContext:
     ACTUAL_BLOCK_DMODEL: gl.constexpr
     NUM_STAGES: gl.constexpr
     IS_CAUSAL: gl.constexpr
+    BALANCE_CAUSAL_WAVES: gl.constexpr
     PRE_LOAD_V: gl.constexpr
     VARLEN: gl.constexpr
     MMA_TYPE: gl.constexpr
@@ -2399,7 +2419,8 @@ class AttentionInnerContext:
             self.qk_scale,
             self.MAX_SEQLENS_Q, self.MAX_SEQLENS_K,
             self.BLOCK_M, self.BLOCK_N, self.BLOCK_DMODEL, self.ACTUAL_BLOCK_DMODEL,
-            MASK_STEPS, self.IS_CAUSAL, SKIP_ENTRY_WAIT,
+            MASK_STEPS, self.IS_CAUSAL, self.BALANCE_CAUSAL_WAVES,
+            SKIP_ENTRY_WAIT,
             self.SEPARATE_K_SLOTS,
             (
                 2
@@ -2435,7 +2456,8 @@ class AttentionInnerContext:
             self.qk_scale,
             self.MAX_SEQLENS_Q, self.MAX_SEQLENS_K,
             self.BLOCK_M, self.BLOCK_N, self.BLOCK_DMODEL, self.ACTUAL_BLOCK_DMODEL,
-            self.IS_CAUSAL, DIAGONAL_PREFETCHED, SKIP_ENTRY_WAIT,
+            self.IS_CAUSAL, self.BALANCE_CAUSAL_WAVES,
+            DIAGONAL_PREFETCHED, SKIP_ENTRY_WAIT,
             self.kt_async_layout, self.v_async_layout,
             self.kt_dot_layout, self.p_dot_layout, self.v_dot_layout,
             self.mma_layout, self.mma_offs_n_col, self.mma_offs_m_row,
@@ -2477,6 +2499,7 @@ class AttentionInnerContext:
             self.MMA_TYPE, self.kt_blocked_layout, self.blocked_layout,
             self.kt_dot_layout, self.p_dot_layout, self.v_dot_layout,
             self.mma_layout, self.mma_offs_n_col, self.mma_offs_m_row,
+            self.BALANCE_CAUSAL_WAVES,
         )
 
 # ---------------------------------------------------------------------------
@@ -2572,6 +2595,14 @@ def get_gluon_cdna_autotune_configs():
 
 def get_gluon_autotune_configs():
     return get_gluon_cdna_autotune_configs()
+
+
+def prune_unsafe_causal_configs(configs, named_args, **kwargs):
+    """Exclude the unsafe causal stage-2 async pipeline when unsupported."""
+    is_causal = kwargs.get("IS_CAUSAL", named_args.get("IS_CAUSAL", False))
+    if _HAS_WARP_PREDICATE or not is_causal:
+        return configs
+    return [config for config in configs if config.kwargs.get("NUM_STAGES") != 2]
 
 
 GLUON_AUTOTUNE_KEYS = ['IS_CAUSAL', 'MAX_SEQLENS_Q', 'MAX_SEQLENS_K', 'ACTUAL_BLOCK_DMODEL', 'HQ', 'HK']
@@ -2871,7 +2902,16 @@ def _compute_attention_tile(
     kt_ptrs = k_base + kt_offs_d[:, None] * stride_kk + kt_offs_n[None, :] * stride_kn
     v_ptrs  = v_base + offs_n[:, None] * stride_vk + offs_d[None, :] * stride_vn
 
-    USE_PIPELINED: gl.constexpr = (NUM_STAGES > 1) and (BLOCK_DMODEL >= 64) and not (BLOCK_DMODEL >= 256 and BLOCK_N >= 64) and not (BLOCK_DMODEL < 128 and BLOCK_N < 64 and num_warps >= 8)
+    UNSAFE_CAUSAL_STAGE2: gl.constexpr = (
+        not HAS_WARP_PREDICATE and IS_CAUSAL and NUM_STAGES == 2
+    )
+    USE_PIPELINED: gl.constexpr = (
+        NUM_STAGES > 1
+        and not UNSAFE_CAUSAL_STAGE2
+        and BLOCK_DMODEL >= 64
+        and not (BLOCK_DMODEL >= 256 and BLOCK_N >= 64)
+        and not (BLOCK_DMODEL < 128 and BLOCK_N < 64 and num_warps >= 8)
+    )
 
     if USE_PIPELINED:
         if BLOCK_DMODEL >= 256 and BLOCK_N >= 32 and num_warps == 8:
@@ -3200,7 +3240,7 @@ def _compute_attention_tile(
             MAX_SEQLENS_Q, MAX_SEQLENS_K, qk_scale,
             MAX_SEQLENS_Q, MAX_SEQLENS_K,
             BLOCK_M, BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
-            NUM_STAGES, IS_CAUSAL, PRE_LOAD_V, False,
+            NUM_STAGES, IS_CAUSAL, BALANCE_CAUSAL_WAVES, PRE_LOAD_V, False,
             MMA_TYPE, kt_blocked_layout, blocked_layout,
             kt_async_layout, v_async_layout,
             kt_dot_layout, p_dot_layout, v_dot_layout,
@@ -3285,7 +3325,7 @@ def _compute_attention_tile(
             MAX_SEQLENS_Q, MAX_SEQLENS_K, qk_scale,
             MAX_SEQLENS_Q, MAX_SEQLENS_K,
             BLOCK_M, BLOCK_N, BLOCK_DMODEL, ACTUAL_BLOCK_DMODEL,
-            NUM_STAGES, IS_CAUSAL, PRE_LOAD_V, False,
+            NUM_STAGES, IS_CAUSAL, BALANCE_CAUSAL_WAVES, PRE_LOAD_V, False,
             MMA_TYPE, kt_blocked_layout, blocked_layout,
             kt_blocked_layout, blocked_layout,
             kt_dot_layout, p_dot_layout, v_dot_layout,
@@ -3475,6 +3515,7 @@ def _compute_attention_tile(
 @triton.autotune(
     configs=get_gluon_autotune_configs(),
     key=GLUON_AUTOTUNE_KEYS,
+    prune_configs_by={"early_config_prune": prune_unsafe_causal_configs},
 )
 @gluon.jit
 def gluon_attn_fwd(Q, K, V, SM_SCALE: gl.constexpr, L, Out,
@@ -3751,13 +3792,11 @@ def run_gluon_attention(q, k, v, o, metadata: MetaData):
         and metadata.max_seqlens_k % 64 == 0
     )
     if use_short_causal_classes:
-        # Without predicated wave pruning, the two-stage rotated full-prefix
-        # path reaches an LLVM shared-memory allocation assertion from S384.
-        # Keep the pinned schedule when the compiler exposes that capability;
-        # otherwise retain the proven portable non-pipelined route.
-        use_nonpipelined_short_causal = (
-            not _HAS_WARP_PREDICATE and metadata.max_seqlens_q >= 384
-        )
+        # Without predicated wave pruning, causal stage-2 lowering is not
+        # portable across Gluon compilers. Keep the specialized short route,
+        # but use its proven non-pipelined schedule for every short class when
+        # the compiler does not expose that capability.
+        use_nonpipelined_short_causal = not _HAS_WARP_PREDICATE
         short_llvm_fn_attrs = ()
         if not use_nonpipelined_short_causal and metadata.max_seqlens_q == 512:
             short_llvm_fn_attrs = (

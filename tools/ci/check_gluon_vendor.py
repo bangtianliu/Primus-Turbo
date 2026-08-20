@@ -21,7 +21,7 @@ KERNEL_FILE = VENDORED_FILES[1]
 PROVENANCE_MARKERS = (
     "# Vendored from https://github.com/AMD-Triton/gluon-kernels",
     "# Source branch: bangtian/fa-fwd-gfx950-gluon-optimized",
-    "# Source commit: 06f7b743ca68270849e46b31f306f30f3dc7b77d",
+    "# Source commit: 05b349b545ef713cd0ba41a3d89ddf3e3eb6b2c3",
 )
 REQUIRED_KERNEL_ENTRY_POINTS = (
     "gluon_attn_fwd",
